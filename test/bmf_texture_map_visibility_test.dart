@@ -1,3 +1,4 @@
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_baidu_mapapi_base/flutter_baidu_mapapi_base.dart' show BMFNativeViewType;
@@ -44,9 +45,13 @@ void main() {
 
     final nativeCreation = platformViews.creates.single;
     expect(nativeCreation['viewType'], BMFNativeViewType.sTextureMapView);
-    expect(nativeCreation['hybrid'], isNot(true));
+    expect(nativeCreation['hybrid'], isTrue);
     expect(createdControllers, hasLength(1));
-    expect(find.byType(AndroidView), findsOneWidget);
+    expect(find.byType(AndroidView), findsNothing);
+    expect(find.byType(PlatformViewLink), findsOneWidget);
+    final surface = tester.widget<AndroidViewSurface>(find.byType(AndroidViewSurface));
+    expect(surface.controller, isA<ExpensiveAndroidViewController>());
+    expect(surface.controller.requiresViewComposition, isTrue);
 
     for (var i = 0; i < 2; i++) {
       scrollController.jumpTo(0);
@@ -62,6 +67,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpAndSettle();
     expect(platformViews.disposals.single['id'], nativeCreation['id']);
+    expect(createdControllers, hasLength(1));
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
   testWidgets('creates an initially visible map once and preserves its native view across rebuilds', (tester) async {
@@ -81,6 +87,8 @@ void main() {
     await tester.pumpWidget(buildPage(15));
     await tester.pumpAndSettle();
     expect(platformViews.creates, hasLength(1));
+    expect(platformViews.creates.single['hybrid'], isTrue);
+    expect(platformViews.creates.single['viewType'], BMFNativeViewType.sTextureMapView);
     expect(callbackCount, 1);
 
     await tester.pumpWidget(buildPage(17));
@@ -107,6 +115,67 @@ void main() {
     expect(callbackCount, 0);
     expect(tester.takeException(), isNull);
     scrollController.dispose();
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('updates hit testing and explicit or inherited direction without recreating the map', (tester) async {
+    var callbackCount = 0;
+    BMFTextureMapWidget map({TextDirection? direction, PlatformViewHitTestBehavior hitTestBehavior = PlatformViewHitTestBehavior.opaque}) => BMFTextureMapWidget(
+          key: const ValueKey('updated-map'),
+          mapOptions: BMFMapOptions(),
+          layoutDirection: direction,
+          hitTestBehavior: hitTestBehavior,
+          onBMFMapCreated: (_) => callbackCount++,
+        );
+    Widget page(Widget map, TextDirection direction) => Directionality(
+          textDirection: direction,
+          child: Align(alignment: Alignment.topLeft, child: SizedBox(width: 320, height: 180, child: map)),
+        );
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+    });
+
+    await tester.pumpWidget(page(map(direction: TextDirection.ltr), TextDirection.ltr));
+    await tester.pumpAndSettle();
+    final nativeCreation = platformViews.creates.single;
+    final controller = tester.widget<AndroidViewSurface>(find.byType(AndroidViewSurface)).controller;
+    expect(nativeCreation['direction'], 0);
+    expect(platformViews.directions, isEmpty);
+
+    await tester.pumpWidget(page(map(direction: TextDirection.rtl, hitTestBehavior: PlatformViewHitTestBehavior.translucent), TextDirection.ltr));
+    await tester.pumpAndSettle();
+    expect(platformViews.directions, [
+      {'id': nativeCreation['id'], 'direction': 1},
+    ]);
+    expect(tester.widget<AndroidViewSurface>(find.byType(AndroidViewSurface)).hitTestBehavior, PlatformViewHitTestBehavior.translucent);
+
+    final inheritedMap = map(hitTestBehavior: PlatformViewHitTestBehavior.transparent);
+    await tester.pumpWidget(page(inheritedMap, TextDirection.ltr));
+    await tester.pumpAndSettle();
+    expect(platformViews.directions.last, {'id': nativeCreation['id'], 'direction': 0});
+    expect(tester.widget<AndroidViewSurface>(find.byType(AndroidViewSurface)).hitTestBehavior, PlatformViewHitTestBehavior.transparent);
+
+    // Reuse the exact widget so only the inherited Directionality changes.
+    await tester.pumpWidget(page(inheritedMap, TextDirection.rtl));
+    await tester.pumpAndSettle();
+    expect(platformViews.directions.last, {'id': nativeCreation['id'], 'direction': 1});
+    expect(platformViews.directions, hasLength(3));
+    await tester.pumpWidget(page(inheritedMap, TextDirection.rtl));
+    await tester.pumpAndSettle();
+
+    expect(platformViews.directions, hasLength(3));
+    expect(tester.widget<AndroidViewSurface>(find.byType(AndroidViewSurface)).controller, same(controller));
+    expect(platformViews.creates, hasLength(1));
+    expect(callbackCount, 1);
+    expect(platformViews.disposals, isEmpty);
+    expect(tester.takeException(), isNull);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
+    expect(platformViews.disposals, [
+      {'id': nativeCreation['id'], 'hybrid': true},
+    ]);
+    expect(callbackCount, 1);
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
   testWidgets('separate visible map instances have independent visibility and native view identities', (tester) async {
@@ -143,6 +212,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(platformViews.creates, hasLength(2));
+    expect(platformViews.creates.every((creation) => creation['hybrid'] == true && creation['viewType'] == BMFNativeViewType.sTextureMapView), isTrue);
     expect(platformViews.creates.map((creation) => creation['id']).toSet(), hasLength(2));
     expect(callbackCount, 2);
     expect(tester.takeException(), isNull);
@@ -195,15 +265,19 @@ Widget _visiblePage(Widget child) => Directionality(
 class _NativePlatformViews {
   final creates = <Map<Object?, Object?>>[];
   final disposals = <Map<Object?, Object?>>[];
+  final directions = <Map<Object?, Object?>>[];
 
   Future<Object?> handle(MethodCall call) async {
     switch (call.method) {
       case 'create':
         final arguments = Map<Object?, Object?>.from(call.arguments as Map);
         creates.add(arguments);
-        return arguments['id'];
+        return arguments['hybrid'] == true ? null : arguments['id'];
       case 'dispose':
         disposals.add(Map<Object?, Object?>.from(call.arguments as Map));
+        return null;
+      case 'setDirection':
+        directions.add(Map<Object?, Object?>.from(call.arguments as Map));
         return null;
       case 'resize':
         final arguments = call.arguments as Map;

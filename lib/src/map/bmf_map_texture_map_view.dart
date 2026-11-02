@@ -38,6 +38,9 @@ class BMFTextureMapWidget extends StatefulWidget {
 
 class _BMFTextureMapWidgetState extends State<BMFTextureMapWidget> {
   final Key _visibilityKey = UniqueKey();
+  late final ValueNotifier<PlatformViewHitTestBehavior> _hitTestBehavior;
+  AndroidViewController? _platformController;
+  TextDirection? _layoutDirection;
   bool _hasBeenVisible = false;
 
   final _gestureRecognizers = <Factory<OneSequenceGestureRecognizer>>[
@@ -45,25 +48,52 @@ class _BMFTextureMapWidgetState extends State<BMFTextureMapWidget> {
   ].toSet();
 
   @override
+  void initState() {
+    super.initState();
+    _hitTestBehavior = ValueNotifier(widget.hitTestBehavior);
+  }
+
+  @override
   Widget build(BuildContext context) {
     if (defaultTargetPlatform == TargetPlatform.iOS) {
       // ios没有textureView
       return Text('BMFTextureMapWidget不支持$defaultTargetPlatform');
     } else if (defaultTargetPlatform == TargetPlatform.android) {
-      // 离屏创建可能使部分设备的外层纹理先生产帧，而 Flutter 尚未绘制和消费帧。
-      // 等地图区域可见后再创建，避免首次缓冲队列阻塞；此后一直保留同一实例。
+      // 首次可见时再创建，并直接合成原生 TextureMapView，避免再经过一层
+      // Flutter 平台视图纹理缓冲队列；此后离屏或重建 Widget 都保留同一实例。
       return VisibilityDetector(
         key: _visibilityKey,
         onVisibilityChanged: _hasBeenVisible ? null : _onVisibilityChanged,
         child: _hasBeenVisible
-            ? AndroidView(
+            ? PlatformViewLink(
                 viewType: BMFNativeViewType.sTextureMapView,
-                onPlatformViewCreated: _onPlatformCreated,
-                gestureRecognizers: _gestureRecognizers, // 渗透手势
-                hitTestBehavior: widget.hitTestBehavior, // 渗透点击事件
-                layoutDirection: widget.layoutDirection, // 嵌入视图文本方向
-                creationParams: widget.mapOptions!.toMap() as dynamic, // 向视图传递参数
-                creationParamsCodec: new StandardMessageCodec(), // 编解码器类型
+                // PlatformViewLink caches this surface; notify it when hit testing changes.
+                surfaceFactory: (context, controller) => ValueListenableBuilder<PlatformViewHitTestBehavior>(
+                  valueListenable: _hitTestBehavior,
+                  builder: (context, hitTestBehavior, child) => AndroidViewSurface(
+                    controller: controller as AndroidViewController,
+                    gestureRecognizers: _gestureRecognizers,
+                    hitTestBehavior: hitTestBehavior,
+                  ),
+                ),
+                onCreatePlatformView: (params) {
+                  final direction = widget.layoutDirection ?? Directionality.of(context);
+                  _layoutDirection = direction;
+                  final controller = PlatformViewsService.initExpensiveAndroidView(
+                    id: params.id,
+                    viewType: BMFNativeViewType.sTextureMapView,
+                    layoutDirection: direction,
+                    creationParams: widget.mapOptions!.toMap() as dynamic,
+                    creationParamsCodec: const StandardMessageCodec(),
+                    onFocus: () => params.onFocusChanged(true),
+                  );
+                  _platformController = controller;
+                  controller
+                    ..addOnPlatformViewCreatedListener(params.onPlatformViewCreated)
+                    ..addOnPlatformViewCreatedListener(_onPlatformCreated)
+                    ..create();
+                  return controller;
+                },
               )
             : const SizedBox.expand(),
       );
@@ -76,11 +106,15 @@ class _BMFTextureMapWidgetState extends State<BMFTextureMapWidget> {
   void didChangeDependencies() {
     print('didChangeDependencies');
     super.didChangeDependencies();
+    _syncLayoutDirection();
   }
 
   @override
   void dispose() {
     VisibilityDetectorController.instance.forget(_visibilityKey);
+    _hitTestBehavior.dispose();
+    // PlatformViewLink owns and disposes the native controller.
+    _platformController = null;
     print('implement dispose');
     super.dispose();
   }
@@ -89,6 +123,21 @@ class _BMFTextureMapWidgetState extends State<BMFTextureMapWidget> {
   void didUpdateWidget(BMFTextureMapWidget oldWidget) {
     print('didUpdateWidget');
     super.didUpdateWidget(oldWidget);
+    _hitTestBehavior.value = widget.hitTestBehavior;
+    _syncLayoutDirection();
+  }
+
+  void _syncLayoutDirection() {
+    final controller = _platformController;
+    if (controller == null) {
+      return;
+    }
+    final direction = widget.layoutDirection ?? Directionality.of(context);
+    if (_layoutDirection == direction) {
+      return;
+    }
+    _layoutDirection = direction;
+    controller.setLayoutDirection(direction);
   }
 
   void _onVisibilityChanged(VisibilityInfo info) {
