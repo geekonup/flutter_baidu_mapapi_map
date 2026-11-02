@@ -8,6 +8,7 @@ import com.baidu.mapapi.map.TextureMapView;
 import android.content.Context;
 import android.util.Log;
 import android.view.View;
+import android.view.ViewParent;
 import androidx.annotation.NonNull;
 import androidx.lifecycle.DefaultLifecycleObserver;
 import androidx.lifecycle.Lifecycle;
@@ -28,6 +29,24 @@ public class FlutterTextureMapView implements PlatformView, DefaultLifecycleObse
     
     
     private boolean mIsDisposed;
+
+    private final Runnable mRedrawAfterResume = new Runnable() {
+        @Override
+        public void run() {
+            if (mIsDisposed || mTextureMapView == null) {
+                return;
+            }
+            // Flutter restores its outer texture after dispatching ON_RESUME.
+            // Request a new SDK frame and repaint the outer texture on the next
+            // frame, even when the map is idle and no touch requests a redraw.
+            mTextureMapView.getMap().mapRefresh(0);
+            mTextureMapView.invalidate();
+            ViewParent parent = mTextureMapView.getParent();
+            if (parent instanceof View) {
+                ((View) parent).invalidate();
+            }
+        }
+    };
 
     public FlutterTextureMapView(Context context, BMFMapController bmfMapController,
                                  LifecycleProxy lifecycleProxy) {
@@ -60,6 +79,9 @@ public class FlutterTextureMapView implements PlatformView, DefaultLifecycleObse
             return;
         }
         mIsDisposed = true;
+        if (mTextureMapView != null) {
+            mTextureMapView.removeCallbacks(mRedrawAfterResume);
+        }
         
         if (mMapController != null) {
             mMapController.release();
@@ -90,12 +112,15 @@ public class FlutterTextureMapView implements PlatformView, DefaultLifecycleObse
     public void onResume(@NonNull LifecycleOwner owner) {
         if (!mIsDisposed && null != mTextureMapView) {
             mTextureMapView.onResume();
+            mTextureMapView.removeCallbacks(mRedrawAfterResume);
+            mTextureMapView.postOnAnimation(mRedrawAfterResume);
         }
     }
 
     @Override
     public void onPause(@NonNull LifecycleOwner owner) {
         if (!mIsDisposed && null != mTextureMapView) {
+            mTextureMapView.removeCallbacks(mRedrawAfterResume);
             mTextureMapView.onPause();
         }
     }
@@ -109,6 +134,7 @@ public class FlutterTextureMapView implements PlatformView, DefaultLifecycleObse
     public void onDestroy(@NonNull LifecycleOwner owner) {
         owner.getLifecycle().removeObserver(this);
         if (!mIsDisposed && null != mTextureMapView) {
+            mTextureMapView.removeCallbacks(mRedrawAfterResume);
             mTextureMapView.onDestroy();
             mTextureMapView = null;
         }
